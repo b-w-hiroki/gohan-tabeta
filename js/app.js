@@ -354,13 +354,27 @@ function openWaterSheet(day, save) {
 async function renderMealCard(day, type, save, previous) {
   const meal = day.meals[type.id];
   const subtotal = mealTotal(meal);
+  const waitForSave = !session.user;
+  const saveItem = async (next, idx) => {
+    if (!waitForSave) {
+      if (idx == null) meal.items.push(next);
+      else if (next) meal.items[idx] = next;
+      else meal.items.splice(idx, 1);
+      await save();
+      return;
+    }
+    // A failed write must not leak into the next save from this view.
+    const items = [...meal.items];
+    if (idx == null) items.push(next);
+    else if (next) items[idx] = next;
+    else items.splice(idx, 1);
+    await putDay({ ...day, meals: { ...day.meals, [type.id]: { ...meal, items } } });
+    meal.items = items;
+  };
 
   const items = h('ul', { class: 'items' },
     meal.items.map((it, idx) => h('li', {},
-      h('button', { class: 'item-main', 'aria-label': `${it.name} ${it.kcal}kcal を編集`, onclick: () => openItemSheet(type, it, async (next) => {
-        if (next) meal.items[idx] = next; else meal.items.splice(idx, 1);
-        await save();
-      }) },
+      h('button', { class: 'item-main', 'aria-label': `${it.name} ${it.kcal}kcal を編集`, onclick: () => openItemSheet(type, it, (next) => saveItem(next, idx), waitForSave) },
       h('span', { class: 'item-name' }, it.name || '(無題)', pfcText(it) ? h('small', { class: 'item-pfc' }, pfcText(it)) : null),
       h('span', { class: 'item-kcal' }, `${fmt(it.kcal)} kcal`),
       icon('chevron-right', 16)))));
@@ -424,9 +438,7 @@ async function renderMealCard(day, type, save, previous) {
         h('small', {}, `${previous.meals[type.id].items.length}品・${fmt(mealTotal(previous.meals[type.id]))}kcal`)) : null) : null),
     thumbs.length ? h('div', { class: 'photos' }, thumbs) : null,
     h('div', { class: 'actions' },
-      actionButton('plus', '食事を追加', { class: 'action-btn primary-soft', onclick: () => openItemSheet(type, null, async (next) => {
-        if (next) { meal.items.push(next); await save(); }
-      }) }),
+      actionButton('plus', '食事を追加', { class: 'action-btn primary-soft', onclick: () => openItemSheet(type, null, (next) => saveItem(next), waitForSave) }),
       h('label', { class: 'action-btn', 'aria-label': '写真を追加' }, fileInput, icon('camera', 18), '写真')),
     memo);
 }
@@ -529,11 +541,11 @@ async function pasteWatchKcal(date) {
 }
 
 // ---------- bottom sheet: add / edit item ----------
-function openSheet(content) {
+function openSheet(content, canDismiss = () => true) {
   const backdrop = h('div', { class: 'sheet-backdrop' });
   const sheet = h('div', { class: 'sheet', role: 'dialog', 'aria-modal': 'true' }, h('div', { class: 'sheet-grip' }), content);
   const close = () => { backdrop.remove(); sheet.remove(); document.body.classList.remove('no-scroll'); };
-  backdrop.addEventListener('click', close);
+  backdrop.addEventListener('click', () => { if (canDismiss()) close(); });
   document.body.classList.add('no-scroll');
   document.body.append(backdrop, sheet);
   return close;
@@ -557,7 +569,7 @@ const pfcOf = (it) => ({ p: it.p, f: it.f, c: it.c });
 const pfcText = (it) => (it.p != null || it.f != null || it.c != null
   ? `P${round1(it.p)} F${round1(it.f)} C${round1(it.c)}` : '');
 
-function openItemSheet(type, item, onDone) {
+function openItemSheet(type, item, onDone, waitForSave) {
   const name = h('input', { type: 'text', placeholder: '例: 焼き魚定食', enterkeyhint: 'next', autocomplete: 'off' });
   const kcal = h('input', { type: 'number', inputmode: 'numeric', placeholder: '0', min: 0, max: 9999, enterkeyhint: 'done' });
   const pfcInput = (label) => h('input', { type: 'number', inputmode: 'decimal', step: 0.1, min: 0, max: 999, placeholder: '-', 'aria-label': label });
@@ -575,8 +587,46 @@ function openItemSheet(type, item, onDone) {
       h('label', {}, 'P たんぱく質(g)', p), h('label', {}, 'F 脂質(g)', f), h('label', {}, 'C 炭水化物(g)', c)));
 
   let close;
+  let saving = false;
+  const error = h('p', { class: 'auth-error', role: 'alert', hidden: true });
+  const saveToMyMenu = (next) => {
+    if (!next || !saveMine.checked) return;
+    const mine = getMyFoods().filter((m) => m.name !== next.name);
+    setMyFoods([next, ...mine].slice(0, 50));
+    toast('マイメニューに保存しました');
+  };
+  const commit = async (next) => {
+    if (saving) return;
+    if (!waitForSave) {
+      saveToMyMenu(next);
+      close();
+      await onDone(next);
+      return;
+    }
+    saving = true;
+    error.hidden = true;
+    form.setAttribute('aria-busy', 'true');
+    const controls = [...form.querySelectorAll('button:not(:disabled), input:not(:disabled)')];
+    controls.forEach((control) => { control.disabled = true; });
+    try {
+      await onDone(next);
+    } catch {
+      error.textContent = next ? '保存できませんでした。入力は残っています。もう一度お試しください。'
+        : '削除できませんでした。もう一度お試しください。';
+      form.removeAttribute('aria-busy');
+      controls.forEach((control) => { control.disabled = false; });
+      error.hidden = false;
+      saving = false;
+      return;
+    }
+    close();
+    saveToMyMenu(next);
+    // A display refresh failure is not a save failure. Do not invite a second write.
+    try { await render(); } catch { toast('記録は更新されました。画面を開き直してください'); }
+  };
   const submit = async (e) => {
     e.preventDefault();
+    if (saving) return;
     const n = name.value.trim();
     const k = Math.max(0, Math.round(Number(kcal.value) || 0));
     if (!n && !k) { name.focus(); return; }
@@ -584,17 +634,12 @@ function openItemSheet(type, item, onDone) {
     for (const [key, el] of [['p', p], ['f', f], ['c', c]]) {
       if (el.value !== '') next[key] = round1(el.value);
     }
-    if (saveMine.checked) {
-      const mine = getMyFoods().filter((m) => m.name !== next.name);
-      setMyFoods([next, ...mine].slice(0, 50));
-      toast('マイメニューに保存しました');
-    }
-    close();
-    await onDone(next);
+    await commit(next);
   };
 
   // Tapping a food adds it to what's already entered, so a set meal can be built up.
   const addFood = (fd) => {
+    if (saving) return;
     name.value = name.value.trim() ? `${name.value.trim()}・${fd.name}` : fd.name;
     kcal.value = (Number(kcal.value) || 0) + (Number(fd.kcal) || 0);
     for (const [key, el] of [['p', p], ['f', f], ['c', c]]) {
@@ -633,15 +678,16 @@ function openItemSheet(type, item, onDone) {
     tabs,
     list,
     h('label', { class: 'check-row' }, saveMine, 'この内容をマイメニューに保存'),
+    error,
     h('div', { class: 'sheet-actions' },
       item ? h('button', { type: 'button', class: 'danger', onclick: async () => {
-        if (!confirm('この項目を削除しますか？')) return;
-        close(); await onDone(null);
+        if (saving || !confirm('この項目を削除しますか？')) return;
+        await commit(null);
       } }, '削除') : null,
       h('button', { type: 'button', class: 'secondary', onclick: () => close() }, 'キャンセル'),
       h('button', { type: 'submit', class: 'primary' }, '保存')));
 
-  close = openSheet(form);
+  close = openSheet(form, () => !saving);
   if (!item) setTimeout(() => focusUnlessTyping(name), 50);
 }
 
